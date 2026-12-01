@@ -8,7 +8,7 @@ ServiceFederator projects an exported HTTP service from one cluster into other c
 - Every export update or withdrawal receives a new epoch. One immutable record is copied into independent per-peer outboxes.
 - A consumer accepts continuous per-source sequences. Receipt does not acknowledge delivery; the acknowledgement advances only after remote state, the multi-source decision, endpoint ownership, the import and its receipt commit together.
 - Compatible sources can share one projected endpoint. A withdrawal removes only that source's reference and deletes the endpoint after its final reference disappears.
-- Health leases include the source, service UID, export epoch, endpoint UID, instance generation and port name. An address reused by a new process cannot inherit an old result.
+- Health leases include the source, service UID, endpoint UID, instance generation, port name and port contract fingerprint. An address reused by a new process cannot inherit an old result, and changing one port's contract invalidates only that port's lease while unchanged ports keep serving across export epochs and restarts.
 - The version 1 fixed-import database remains executable input. Opening it with the current server migrates source ownership and emits one migration receipt per original source.
 
 ## Run the topology
@@ -28,9 +28,13 @@ GET  /v1/services
 GET  /v1/outbox/{peer}
 GET  /v1/imports
 GET  /v1/imports/{namespace}/{name}
+GET  /v1/imports/{namespace}/{name}/probe-history
+POST /v1/imports/{namespace}/{name}/probe
 GET  /v1/receipts
 GET  /v1/audit
 ```
+
+An import can expose several ports at once, for example an `https` data port and an `http` admin port. Each endpoint carries a `port_health` map with one independent result per port name; one unreachable port records its own failure and never blanks the other ports on the same endpoint. A probe POST returns one result per endpoint/port pair. Results superseded by a contract or endpoint change stay in the database as history and are listed separately by `probe-history`, while only fingerprint-matching current leases appear in the import view. `/v1/state` reports both `healthy_endpoints` and per-port `healthy_ports`/`total_ports`.
 
 Stop the topology with `docker compose down`. Add `-v` only when the SQLite volumes should also be discarded.
 
@@ -96,7 +100,7 @@ go vet ./...
 docker build -t servicefederator:local .
 ```
 
-The native tests cover independent fanout streams, sequence gaps, projection acknowledgement boundaries, shared endpoint withdrawal, generation-bound probes, cluster identity and the real v1 migration. `/v1/audit` cross-checks watermarks, imports, source references, decision heads, record digests, live probe ownership and duplicate receipts from one read transaction.
+The native tests cover independent fanout streams, sequence gaps, projection acknowledgement boundaries, shared endpoint withdrawal, per-port and generation-bound probes including HTTPS, lease survival across contract changes, cluster identity and the real v1 migration. `/v1/audit` cross-checks watermarks, imports, source references, decision heads, record digests, live probe ownership and duplicate receipts from one read transaction.
 
 ## Directory map
 

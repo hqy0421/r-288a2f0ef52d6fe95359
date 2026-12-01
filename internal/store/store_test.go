@@ -2,13 +2,22 @@ package store_test
 
 import (
 	"context"
+	"database/sql"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"testing"
 	"time"
 
 	"servicefederator/internal/store"
+
+	_ "modernc.org/sqlite"
 )
+
+func sqlOpenLegacy(t *testing.T, path string) (*sql.DB, error) {
+	t.Helper()
+	return sql.Open("sqlite", "file:"+path+"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)")
+}
 
 func TestFanoutKeepsSameRecordWithIndependentSequences(t *testing.T) {
 	ctx := context.Background()
@@ -137,7 +146,9 @@ func TestSharedEndpointSurvivesOneSourceWithdrawal(t *testing.T) {
 func TestProbeIdentityPreventsAddressReuseLeak(t *testing.T) {
 	ctx := context.Background()
 	database := openStore(t, "consumer")
-	oldKey := store.ProbeKey{SourceCluster: "east", ServiceUID: "catalog", ExportEpoch: 1, EndpointUID: "ep-1", InstanceGeneration: 1, PortName: "http"}
+	port := store.PortContract{Name: "http", Protocol: "http", Port: 80, TargetPort: 18081}
+	oldKey := store.ProbeKey{SourceCluster: "east", ServiceUID: "catalog", ExportEpoch: 1, EndpointUID: "ep-1",
+		InstanceGeneration: 1, PortName: "http", ContractFingerprint: store.PortFingerprint(port)}
 	newKey := oldKey
 	newKey.ExportEpoch = 2
 	newKey.InstanceGeneration = 2
@@ -147,6 +158,189 @@ func TestProbeIdentityPreventsAddressReuseLeak(t *testing.T) {
 	}
 	if _, err := database.Probe(ctx, newKey); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("new incarnation reused old health: %v", err)
+	}
+}
+
+func TestPortFingerprintChangesOnlyWithContract(t *testing.T) {
+	base := store.PortContract{Name: "https", Protocol: "https", Port: 443, TargetPort: 18443}
+	sameContract := base
+	changedTarget := base
+	changedTarget.TargetPort = 28443
+	changedProtocol := base
+	changedProtocol.Protocol = store.ProtocolHTTP
+	changedServicePort := base
+	changedServicePort.Port = 8443
+	if store.PortFingerprint(base) != store.PortFingerprint(sameContract) {
+		t.Fatal("identical contract produced different fingerprints")
+	}
+	if store.PortFingerprint(base) == store.PortFingerprint(changedTarget) {
+		t.Fatal("target port change did not rotate fingerprint")
+	}
+	if store.PortFingerprint(base) == store.PortFingerprint(changedProtocol) {
+		t.Fatal("protocol change did not rotate fingerprint")
+	}
+	if store.PortFingerprint(base) == store.PortFingerprint(changedServicePort) {
+		t.Fatal("service port change did not rotate fingerprint")
+	}
+}
+
+func TestUnchangedPortLeaseSurvivesNewEpochAndChangedPortIsReplaced(t *testing.T) {
+	ctx := context.Background()
+	database := openStore(t, "consumer")
+	for _, peer := range []string{"east"} {
+		if _, err := database.PutPeer(ctx, store.Cluster{ID: peer, BaseURL: "http://east:8080"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	receive := func(epoch int64, ports []store.PortContract) {
+		record := store.ExportRecord{ID: fmt.Sprintf("east:catalog:%d", epoch), SourceCluster: "east", ServiceUID: "catalog-east",
+			Namespace: "default", Name: "catalog", Epoch: epoch, Generation: epoch, Ports: ports,
+			Endpoints: []store.Endpoint{{UID: "ep-1", ServiceUID: "catalog-east", Host: "fixture", InstanceGeneration: 1}}}
+		record.Digest, _ = record.CalculateDigest()
+		if _, err := database.Receive(ctx, "east", []store.Envelope{{PeerID: "consumer", Sequence: epoch, Record: record}}); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := database.ApplyInbox(ctx, "east", epoch); err != nil {
+			t.Fatal(err)
+		}
+	}
+	httpsPort := store.PortContract{Name: "https", Protocol: "https", Port: 443, TargetPort: 18443}
+	adminPort := store.PortContract{Name: "admin", Protocol: "http", Port: 9090, TargetPort: 19090}
+	receive(1, []store.PortContract{httpsPort, adminPort})
+	key := store.ServiceKey{Namespace: "default", Name: "catalog"}
+	targets, err := database.ProbeTargets(ctx, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(targets) != 2 {
+		t.Fatalf("expected one target per port, got %d: %+v", len(targets), targets)
+	}
+	now := time.Now().UTC()
+	for _, target := range targets {
+		if err := database.SaveProbe(ctx, store.ProbeResult{Key: target.ProbeKey, Healthy: true, CheckedAt: now,
+			LeaseUntil: now.Add(time.Hour)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Only the admin port contract changes; the HTTPS port is byte-identical.
+	adminV2 := adminPort
+	adminV2.TargetPort = 19091
+	receive(2, []store.PortContract{httpsPort, adminV2})
+	imported, err := database.Import(ctx, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(imported.Endpoints) != 1 {
+		t.Fatalf("missing endpoint: %+v", imported.Endpoints)
+	}
+	health := imported.Endpoints[0].PortHealth
+	if len(health) != 1 {
+		t.Fatalf("changed admin port must have no live result, unchanged https port must keep its lease: %+v", health)
+	}
+	httpsResult, ok := health["https"]
+	if !ok {
+		t.Fatalf("unchanged port lost its lease after new epoch: %+v", health)
+	}
+	if !httpsResult.Healthy || httpsResult.Key.ExportEpoch != 1 {
+		t.Fatalf("surviving lease is not the original epoch-1 result: %+v", httpsResult)
+	}
+	// The superseded admin result remains stored as history.
+	history, err := database.PortProbeHistory(ctx, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(history["admin"]) != 1 || history["admin"][0].Key.ContractFingerprint == store.PortFingerprint(adminV2) {
+		t.Fatalf("superseded admin lease was not retained as history: %+v", history)
+	}
+	// Re-probing the changed port establishes a fresh lease without touching https.
+	targets, _ = database.ProbeTargets(ctx, key)
+	var adminTarget store.ProbeTarget
+	for _, target := range targets {
+		if target.ProbeKey.PortName == "admin" {
+			adminTarget = target
+		}
+	}
+	if adminTarget.ProbeKey.ContractFingerprint != store.PortFingerprint(adminV2) {
+		t.Fatalf("new admin target does not carry the new fingerprint: %+v", adminTarget)
+	}
+	if err := database.SaveProbe(ctx, store.ProbeResult{Key: adminTarget.ProbeKey, Healthy: true,
+		CheckedAt: now.Add(time.Minute), LeaseUntil: now.Add(time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	imported, _ = database.Import(ctx, key)
+	health = imported.Endpoints[0].PortHealth
+	if len(health) != 2 {
+		t.Fatalf("both ports should now have live per-port results: %+v", health)
+	}
+}
+
+func TestPerPortHealthPersistsAcrossReopen(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "persist.db")
+	database, err := store.Open(ctx, path, "consumer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.PutPeer(ctx, store.Cluster{ID: "east", BaseURL: "http://east:8080"}); err != nil {
+		t.Fatal(err)
+	}
+	ports := []store.PortContract{
+		{Name: "https", Protocol: "https", Port: 443, TargetPort: 18443},
+		{Name: "admin", Protocol: "http", Port: 9090, TargetPort: 19090},
+	}
+	record := store.ExportRecord{ID: "east:catalog:1", SourceCluster: "east", ServiceUID: "catalog-east",
+		Namespace: "default", Name: "catalog", Epoch: 1, Generation: 1, Ports: ports,
+		Endpoints: []store.Endpoint{{UID: "ep-1", ServiceUID: "catalog-east", Host: "fixture", InstanceGeneration: 1}}}
+	record.Digest, _ = record.CalculateDigest()
+	if _, err := database.Receive(ctx, "east", []store.Envelope{{PeerID: "consumer", Sequence: 1, Record: record}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := database.ApplyInbox(ctx, "east", 1); err != nil {
+		t.Fatal(err)
+	}
+	targets, err := database.ProbeTargets(ctx, store.ServiceKey{Namespace: "default", Name: "catalog"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	for _, target := range targets {
+		result := store.ProbeResult{Key: target.ProbeKey, CheckedAt: now, LeaseUntil: now.Add(time.Hour)}
+		if target.Port.Name == "admin" {
+			result.Error = "connection refused"
+			result.FailureCount = 1
+		} else {
+			result.Healthy = true
+			result.StatusCode = 200
+		}
+		if err := database.SaveProbe(ctx, result); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := database.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := store.Open(ctx, path, "consumer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	imported, err := reopened.Import(ctx, store.ServiceKey{Namespace: "default", Name: "catalog"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	health := imported.Endpoints[0].PortHealth
+	if len(health) != 2 {
+		t.Fatalf("per-port health did not survive restart: %+v", health)
+	}
+	if !health["https"].Healthy || health["admin"].Healthy {
+		t.Fatalf("restart mixed up per-port results: %+v", health)
+	}
+	summary, err := reopened.Summary(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if summary.HealthyPorts != 1 || summary.TotalPorts != 2 || summary.HealthyEndpoints != 1 {
+		t.Fatalf("summary did not separate port health: %+v", summary)
 	}
 }
 
@@ -166,7 +360,7 @@ func TestLegacyV1MigrationPreservesSourcesAndReceipts(t *testing.T) {
 	}
 	defer database.Close()
 	version, _ := database.SchemaVersion(ctx)
-	if version != 3 {
+	if version != 4 {
 		t.Fatalf("legacy schema did not reach current version: %d", version)
 	}
 	imported, err := database.Import(ctx, store.ServiceKey{Namespace: "default", Name: "catalog"})
@@ -195,6 +389,126 @@ func TestClusterIdentityCannotOpenAnotherClustersDatabase(t *testing.T) {
 	database.Close()
 	if _, err := store.Open(ctx, path, "cluster-b"); err == nil {
 		t.Fatal("opened database with wrong cluster identity")
+	}
+}
+
+func TestSummaryCountsOnlyNewestLeasePerPortAcrossEpochs(t *testing.T) {
+	ctx := context.Background()
+	database := openStore(t, "consumer")
+	if _, err := database.PutPeer(ctx, store.Cluster{ID: "east", BaseURL: "http://east:8080"}); err != nil {
+		t.Fatal(err)
+	}
+	port := store.PortContract{Name: "https", Protocol: store.ProtocolHTTPS, Port: 443, TargetPort: 18443}
+	receive := func(epoch int64) {
+		record := store.ExportRecord{ID: fmt.Sprintf("east:catalog:%d", epoch), SourceCluster: "east", ServiceUID: "catalog-east",
+			Namespace: "default", Name: "catalog", Epoch: epoch, Generation: epoch, Ports: []store.PortContract{port},
+			Endpoints: []store.Endpoint{{UID: "ep-1", ServiceUID: "catalog-east", Host: "fixture", InstanceGeneration: 1}}}
+		record.Digest, _ = record.CalculateDigest()
+		if _, err := database.Receive(ctx, "east", []store.Envelope{{PeerID: "consumer", Sequence: epoch, Record: record}}); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := database.ApplyInbox(ctx, "east", epoch); err != nil {
+			t.Fatal(err)
+		}
+	}
+	receive(1)
+	targets, err := database.ProbeTargets(ctx, store.ServiceKey{Namespace: "default", Name: "catalog"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	// Epoch 1 probe is healthy, then the same unchanged contract is re-probed
+	// unhealthy at epoch 2. The summary must count one port, currently unhealthy.
+	if err := database.SaveProbe(ctx, store.ProbeResult{Key: targets[0].ProbeKey, Healthy: true,
+		CheckedAt: now, LeaseUntil: now.Add(time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	receive(2)
+	targets, err = database.ProbeTargets(ctx, store.ServiceKey{Namespace: "default", Name: "catalog"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := database.SaveProbe(ctx, store.ProbeResult{Key: targets[0].ProbeKey, Healthy: false, FailureCount: 1,
+		CheckedAt: now.Add(time.Minute), LeaseUntil: now.Add(time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	summary, err := database.Summary(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if summary.TotalPorts != 1 || summary.HealthyPorts != 0 || summary.HealthyEndpoints != 0 {
+		t.Fatalf("duplicate epochs inflated the lease counts: %+v", summary)
+	}
+	// A healthy re-probe at epoch 3 flips the single port back to healthy.
+	receive(3)
+	targets, _ = database.ProbeTargets(ctx, store.ServiceKey{Namespace: "default", Name: "catalog"})
+	if err := database.SaveProbe(ctx, store.ProbeResult{Key: targets[0].ProbeKey, Healthy: true,
+		CheckedAt: now.Add(2 * time.Minute), LeaseUntil: now.Add(time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	summary, err = database.Summary(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if summary.TotalPorts != 1 || summary.HealthyPorts != 1 || summary.HealthyEndpoints != 1 {
+		t.Fatalf("single port should report one healthy lease: %+v", summary)
+	}
+}
+
+func TestV3ToV4MigrationRebuildsProbeTableWithFingerprint(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "v3.db")
+	// Hand-build a version-3 database with the pre-fingerprint probes table so
+	// the upgrade path itself, not only the fresh-schema path, is exercised.
+	db, err := sqlOpenLegacy(t, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`CREATE TABLE metadata(key TEXT PRIMARY KEY, value TEXT NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO metadata(key,value) VALUES('cluster_id','consumer')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`CREATE TABLE probes (
+		probe_key TEXT PRIMARY KEY, source_cluster TEXT NOT NULL, service_uid TEXT NOT NULL,
+		export_epoch INTEGER NOT NULL, endpoint_uid TEXT NOT NULL, instance_generation INTEGER NOT NULL,
+		port_name TEXT NOT NULL, result_json TEXT NOT NULL, healthy INTEGER NOT NULL,
+		checked_at TEXT NOT NULL, lease_until TEXT NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`PRAGMA user_version=3`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	database, err := store.Open(ctx, path, "consumer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	version, err := database.SchemaVersion(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if version != 4 {
+		t.Fatalf("v3 database did not reach version 4: %d", version)
+	}
+	// Fresh probes on the rebuilt table require and persist a fingerprint.
+	port := store.PortContract{Name: "https", Protocol: store.ProtocolHTTPS, Port: 443, TargetPort: 18443}
+	key := store.ProbeKey{SourceCluster: "east", ServiceUID: "svc", ExportEpoch: 1, EndpointUID: "ep",
+		InstanceGeneration: 1, PortName: "https", ContractFingerprint: store.PortFingerprint(port)}
+	now := time.Now().UTC()
+	if err := database.SaveProbe(ctx, store.ProbeResult{Key: key, Healthy: true, CheckedAt: now, LeaseUntil: now.Add(time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	stored, err := database.Probe(ctx, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.Key.ContractFingerprint != store.PortFingerprint(port) {
+		t.Fatalf("fingerprint did not survive the rebuilt table: %+v", stored.Key)
 	}
 }
 

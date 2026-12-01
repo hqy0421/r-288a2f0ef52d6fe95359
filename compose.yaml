@@ -17,15 +17,15 @@ services:
   fixture-east:
     image: golang:1.23-bookworm
     working_dir: /src
-    command: ["go", "run", "./cmd/fixture-service", "-listen", ":18081", "-name", "catalog-east"]
+    command: ["go", "run", "./cmd/fixture-service", "-listen", ":18081", "-tls-listen", ":18443", "-name", "catalog-east"]
     volumes: [".:/src:ro"]
-    ports: ["18081:18081"]
+    ports: ["18081:18081", "18443:18443"]
   fixture-west:
     image: golang:1.23-bookworm
     working_dir: /src
-    command: ["go", "run", "./cmd/fixture-service", "-listen", ":18082", "-name", "catalog-west"]
+    command: ["go", "run", "./cmd/fixture-service", "-listen", ":18082", "-tls-listen", ":18444", "-name", "catalog-west"]
     volumes: [".:/src:ro"]
-    ports: ["18082:18082"]
+    ports: ["18082:18082", "18444:18444"]
 volumes:
   producer-data:
   consumer-east-data:

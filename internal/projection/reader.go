@@ -16,3 +16,6 @@ func (r *Reader) List(ctx context.Context) ([]store.Import, error) { return r.st
 func (r *Reader) Receipts(ctx context.Context, limit int) ([]store.Receipt, error) {
 	return r.store.Receipts(ctx, limit)
 }
+func (r *Reader) ProbeHistory(ctx context.Context, key store.ServiceKey) (map[string][]store.ProbeResult, error) {
+	return r.store.PortProbeHistory(ctx, key)
+}

@@ -228,3 +228,49 @@ func (s *Store) migrateV2ToV3(ctx context.Context) error {
 	}
 	return nil
 }
+
+// migrateV3ToV4 binds probe leases to a port contract fingerprint. Old rows are
+// epoch-keyed without a fingerprint, so they stay in the table as historical
+// results but can never match a current lease identity; the rebuilt table adds
+// the fingerprint column and the per-port lookup index.
+func (s *Store) migrateV3ToV4(ctx context.Context) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin v3 migration: %w", err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `DROP TABLE IF EXISTS probes`); err != nil {
+		return fmt.Errorf("drop epoch-bound probe table: %w", err)
+	}
+	statements := []string{
+		`CREATE TABLE probes (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			probe_key TEXT NOT NULL UNIQUE,
+			source_cluster TEXT NOT NULL,
+			service_uid TEXT NOT NULL,
+			export_epoch INTEGER NOT NULL,
+			endpoint_uid TEXT NOT NULL,
+			instance_generation INTEGER NOT NULL,
+			port_name TEXT NOT NULL,
+			contract_fingerprint TEXT NOT NULL DEFAULT '',
+			result_json TEXT NOT NULL,
+			healthy INTEGER NOT NULL,
+			checked_at TEXT NOT NULL,
+			lease_until TEXT NOT NULL
+		)`,
+		`CREATE INDEX probes_endpoint_idx ON probes(endpoint_uid, instance_generation, port_name, lease_until)`,
+		`CREATE INDEX probes_lease_idx ON probes(source_cluster, service_uid, endpoint_uid, instance_generation, port_name, contract_fingerprint, lease_until)`,
+	}
+	for _, statement := range statements {
+		if _, err := tx.ExecContext(ctx, statement); err != nil {
+			return fmt.Errorf("upgrade v3 schema: %w", err)
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `PRAGMA user_version=4`); err != nil {
+		return fmt.Errorf("set schema version 4: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit v3 migration: %w", err)
+	}
+	return nil
+}

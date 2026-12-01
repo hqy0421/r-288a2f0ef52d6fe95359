@@ -219,20 +219,45 @@ func checkRemoteExportDigests(ctx context.Context, tx *sql.Tx) ([]Finding, error
 }
 
 func checkProbeOwnership(ctx context.Context, tx *sql.Tx) ([]Finding, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT p.probe_key FROM probes p LEFT JOIN endpoint_sources es
-		ON es.source_cluster=p.source_cluster AND es.service_uid=p.service_uid AND es.export_epoch=p.export_epoch AND es.endpoint_uid=p.endpoint_uid
-		WHERE es.endpoint_uid IS NULL AND p.lease_until>?`, time.Now().UTC().Format(time.RFC3339Nano))
+	// The lease identity excludes the export epoch, so the ownership join must
+	// not require it either: an unchanged port keeps its valid lease after a new
+	// epoch. Contract and incarnation mismatches are checked separately below.
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	rows, err := tx.QueryContext(ctx, `SELECT p.probe_key,p.port_name,p.instance_generation,p.contract_fingerprint,
+		COALESCE(i.ports_json,'') FROM probes p
+		LEFT JOIN endpoint_sources es ON es.source_cluster=p.source_cluster AND es.service_uid=p.service_uid
+			AND es.endpoint_uid=p.endpoint_uid
+		LEFT JOIN imports i ON i.id=es.import_id
+		WHERE p.lease_until>?`, now)
 	if err != nil {
 		return nil, fmt.Errorf("audit probes: %w", err)
 	}
 	defer rows.Close()
 	var findings []Finding
 	for rows.Next() {
-		var key string
-		if err := rows.Scan(&key); err != nil {
+		var key, portName, fingerprint, portsJSON string
+		var generation int64
+		if err := rows.Scan(&key, &portName, &generation, &fingerprint, &portsJSON); err != nil {
 			return nil, err
 		}
-		findings = append(findings, Finding{Code: "ACTIVE_ORPHAN_PROBE", Severity: SeverityWarning, Object: key, Detail: "unexpired probe has no active endpoint source"})
+		if portsJSON == "" {
+			findings = append(findings, Finding{Code: "ACTIVE_ORPHAN_PROBE", Severity: SeverityWarning, Object: key, Detail: "unexpired probe has no active endpoint source"})
+			continue
+		}
+		var ports []store.PortContract
+		if err := jsonDecode(portsJSON, &ports); err != nil {
+			return nil, fmt.Errorf("decode projected ports for probe %s: %w", key, err)
+		}
+		matched := false
+		for _, port := range ports {
+			if port.Name == portName && store.PortFingerprint(port) == fingerprint {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			findings = append(findings, Finding{Code: "SUPERSEDED_PORT_LEASE", Severity: SeverityWarning, Object: key, Detail: "unexpired probe belongs to a superseded port contract; retained as history"})
+		}
 	}
 	return findings, rows.Err()
 }

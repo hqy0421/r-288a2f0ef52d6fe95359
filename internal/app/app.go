@@ -79,6 +79,7 @@ func (a *App) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/reconcile", a.runReconcile)
 	mux.HandleFunc("GET /v1/imports", a.listImports)
 	mux.HandleFunc("GET /v1/imports/{namespace}/{name}", a.getImport)
+	mux.HandleFunc("GET /v1/imports/{namespace}/{name}/probe-history", a.probeHistory)
 	mux.HandleFunc("POST /v1/imports/{namespace}/{name}/probe", a.probeImport)
 	mux.HandleFunc("GET /v1/receipts", a.receipts)
 	mux.HandleFunc("GET /v1/audit", a.audit)
@@ -271,6 +272,14 @@ func (a *App) listImports(w http.ResponseWriter, r *http.Request) {
 }
 func (a *App) getImport(w http.ResponseWriter, r *http.Request) {
 	value, err := a.Projection.Get(r.Context(), r.PathValue("namespace"), r.PathValue("name"))
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, value)
+}
+func (a *App) probeHistory(w http.ResponseWriter, r *http.Request) {
+	value, err := a.Projection.ProbeHistory(r.Context(), store.ServiceKey{Namespace: r.PathValue("namespace"), Name: r.PathValue("name")})
 	if err != nil {
 		writeError(w, err)
 		return

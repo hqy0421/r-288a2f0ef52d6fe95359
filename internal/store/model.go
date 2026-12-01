@@ -13,8 +13,9 @@ import (
 )
 
 const (
-	ProtocolHTTP = "http"
-	ProtocolTCP  = "tcp"
+	ProtocolHTTP  = "http"
+	ProtocolHTTPS = "https"
+	ProtocolTCP   = "tcp"
 )
 
 var (
@@ -60,7 +61,7 @@ func (p PortContract) Validate() error {
 	if p.Protocol == "" {
 		p.Protocol = ProtocolHTTP
 	}
-	if p.Protocol != ProtocolHTTP && p.Protocol != ProtocolTCP {
+	if p.Protocol != ProtocolHTTP && p.Protocol != ProtocolHTTPS && p.Protocol != ProtocolTCP {
 		return fmt.Errorf("unsupported protocol %q", p.Protocol)
 	}
 	if p.Port < 1 || p.Port > 65535 || p.TargetPort < 1 || p.TargetPort > 65535 {
@@ -310,24 +311,27 @@ type Import struct {
 }
 
 type ImportedEndpoint struct {
-	UID                string       `json:"uid"`
-	Host               string       `json:"host"`
-	InstanceGeneration int64        `json:"instance_generation"`
-	Sources            []string     `json:"sources"`
-	Health             *ProbeResult `json:"health,omitempty"`
+	UID                string                 `json:"uid"`
+	Host               string                 `json:"host"`
+	InstanceGeneration int64                  `json:"instance_generation"`
+	Sources            []string               `json:"sources"`
+	Health             *ProbeResult           `json:"health,omitempty"`
+	PortHealth         map[string]ProbeResult `json:"port_health,omitempty"`
 }
 
 type ProbeKey struct {
-	SourceCluster      string `json:"source_cluster"`
-	ServiceUID         string `json:"service_uid"`
-	ExportEpoch        int64  `json:"export_epoch"`
-	EndpointUID        string `json:"endpoint_uid"`
-	InstanceGeneration int64  `json:"instance_generation"`
-	PortName           string `json:"port_name"`
+	SourceCluster       string `json:"source_cluster"`
+	ServiceUID          string `json:"service_uid"`
+	ExportEpoch         int64  `json:"export_epoch"`
+	EndpointUID         string `json:"endpoint_uid"`
+	InstanceGeneration  int64  `json:"instance_generation"`
+	PortName            string `json:"port_name"`
+	ContractFingerprint string `json:"contract_fingerprint"`
 }
 
 func (k ProbeKey) String() string {
-	return fmt.Sprintf("%s/%s/%d/%s/%d/%s", k.SourceCluster, k.ServiceUID, k.ExportEpoch, k.EndpointUID, k.InstanceGeneration, k.PortName)
+	return fmt.Sprintf("%s/%s/%d/%s/%d/%s/%s", k.SourceCluster, k.ServiceUID, k.ExportEpoch, k.EndpointUID,
+		k.InstanceGeneration, k.PortName, k.ContractFingerprint)
 }
 
 type ProbeResult struct {
@@ -362,6 +366,8 @@ type StateSummary struct {
 	PendingInbox     int            `json:"pending_inbox"`
 	Imports          int            `json:"imports"`
 	HealthyEndpoints int            `json:"healthy_endpoints"`
+	HealthyPorts     int            `json:"healthy_ports"`
+	TotalPorts       int            `json:"total_ports"`
 	GeneratedAt      time.Time      `json:"generated_at"`
 }
 
@@ -398,6 +404,20 @@ func ContractsEqual(left, right []PortContract) bool {
 		}
 	}
 	return true
+}
+
+// PortFingerprint is the stable identity of one port contract. A probe lease is
+// bound to it so that changing a single port invalidates only that port's
+// lease, while an unchanged port keeps serving its result across export
+// epochs, endpoint source changes and process restarts. The fingerprint
+// normalizes the protocol itself because an empty protocol means HTTP, so the
+// same logical contract cannot produce two identities depending on whether it
+// passed through canonicalization.
+func PortFingerprint(port PortContract) string {
+	canonical := CanonicalPorts([]PortContract{port})[0]
+	payload, _ := json.Marshal(canonical)
+	sum := sha256.Sum256(payload)
+	return hex.EncodeToString(sum[:16])
 }
 
 func validateID(label, value string) error {

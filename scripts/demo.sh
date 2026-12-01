@@ -10,7 +10,7 @@ json_post() { curl -fsS -X POST -H 'Content-Type: application/json' --data "$3" 
 
 json_put "$producer" /v1/peers/consumer-east '{"base_url":"http://consumer-east:8080","priority":100}'
 json_put "$producer" /v1/peers/consumer-west '{"base_url":"http://consumer-west:8080","priority":100}'
-json_post "$producer" /v1/services '{"uid":"catalog-uid","namespace":"default","name":"catalog","generation":1,"ports":[{"name":"http","protocol":"http","port":80,"target_port":18081}],"endpoints":[{"uid":"catalog-east-1","host":"fixture-east","instance_generation":1}]}'
+json_post "$producer" /v1/services '{"uid":"catalog-uid","namespace":"default","name":"catalog","generation":1,"ports":[{"name":"https","protocol":"https","port":443,"target_port":18443},{"name":"admin","protocol":"http","port":9090,"target_port":18081}],"endpoints":[{"uid":"catalog-east-1","host":"fixture-east","instance_generation":1}]}'
 json_post "$producer" /v1/exports/catalog-uid '{"peers":["consumer-east","consumer-west"]}'
 json_post "$producer" /v1/exchange/sync/consumer-east '{}'
 json_post "$producer" /v1/exchange/sync/consumer-west '{}'

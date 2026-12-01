@@ -14,7 +14,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const currentSchemaVersion = 3
+const currentSchemaVersion = 4
 
 type Store struct {
 	db        *sql.DB
@@ -130,6 +130,12 @@ func (s *Store) migrate(ctx context.Context) error {
 	}
 	if version == 2 {
 		if err := s.migrateV2ToV3(ctx); err != nil {
+			return err
+		}
+		version = 3
+	}
+	if version == 3 {
+		if err := s.migrateV3ToV4(ctx); err != nil {
 			return err
 		}
 	}
@@ -302,19 +308,22 @@ var currentSchemaStatements = []string{
 		FOREIGN KEY(import_id, endpoint_uid) REFERENCES import_endpoints(import_id, uid) ON DELETE CASCADE
 	)`,
 	`CREATE TABLE IF NOT EXISTS probes (
-		probe_key TEXT PRIMARY KEY,
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		probe_key TEXT NOT NULL UNIQUE,
 		source_cluster TEXT NOT NULL,
 		service_uid TEXT NOT NULL,
 		export_epoch INTEGER NOT NULL,
 		endpoint_uid TEXT NOT NULL,
 		instance_generation INTEGER NOT NULL,
 		port_name TEXT NOT NULL,
+		contract_fingerprint TEXT NOT NULL DEFAULT '',
 		result_json TEXT NOT NULL,
 		healthy INTEGER NOT NULL,
 		checked_at TEXT NOT NULL,
 		lease_until TEXT NOT NULL
 	)`,
-	`CREATE INDEX IF NOT EXISTS probes_endpoint_idx ON probes(endpoint_uid, instance_generation, lease_until)`,
+	`CREATE INDEX IF NOT EXISTS probes_endpoint_idx ON probes(endpoint_uid, instance_generation, port_name, lease_until)`,
+	`CREATE INDEX IF NOT EXISTS probes_lease_idx ON probes(source_cluster, service_uid, endpoint_uid, instance_generation, port_name, contract_fingerprint, lease_until)`,
 	`CREATE TABLE IF NOT EXISTS receipts (
 		id INTEGER PRIMARY KEY AUTOINCREMENT,
 		kind TEXT NOT NULL,
